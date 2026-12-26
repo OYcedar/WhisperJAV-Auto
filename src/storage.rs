@@ -101,6 +101,7 @@ pub fn active(base: &Path) -> Result<bool> {
 
 pub struct VideoLock {
     _handle: File,
+    pub recovered: bool,
     #[cfg(not(windows))]
     path: PathBuf,
 }
@@ -110,9 +111,10 @@ impl VideoLock {
         let mut name = video.as_os_str().to_owned();
         name.push(".whisperjav.lock");
         let path = PathBuf::from(name);
-        let handle = platform::video_lock(&path)?;
+        let (handle, recovered) = platform::video_lock(&path)?;
         Ok(Self {
             _handle: handle,
+            recovered,
             #[cfg(not(windows))]
             path,
         })
@@ -122,13 +124,44 @@ impl VideoLock {
 #[cfg(not(windows))]
 impl Drop for VideoLock {
     fn drop(&mut self) {
-        let _ = remove_file(&self.path);
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(held), Ok(entry)) = (self._handle.metadata(), fs::symlink_metadata(&self.path))
+            && (held.dev(), held.ino()) == (entry.dev(), entry.ino())
+        {
+            let _ = remove_file(&self.path);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn video_sidecar_recovery_is_exclusive_and_never_truncates() {
+        let base = tempfile::tempdir().unwrap();
+        let video = base.path().join("片段 [1].mp4");
+        let sidecar = base.path().join("片段 [1].mp4.whisperjav.lock");
+        for recovered in [false, true] {
+            if recovered {
+                fs::write(&sidecar, []).unwrap();
+            }
+            let lock = VideoLock::new(&video).unwrap();
+            assert_eq!(lock.recovered, recovered);
+            assert!(VideoLock::new(&video).is_err());
+            drop(lock);
+            assert!(!sidecar.exists());
+        }
+        fs::write(&sidecar, b"someone else's lock").unwrap();
+        assert!(VideoLock::new(&video).is_err());
+        assert_eq!(fs::read(&sidecar).unwrap(), b"someone else's lock");
+        fs::remove_file(&sidecar).unwrap();
+        let other = base.path().join("another-file");
+        fs::write(&other, []).unwrap();
+        fs::hard_link(&other, &sidecar).unwrap();
+        assert!(VideoLock::new(&video).is_err());
+        assert!(other.is_file() && sidecar.is_file());
+    }
+
     #[test]
     fn publish_does_not_overwrite() {
         let base = tempfile::tempdir().unwrap();

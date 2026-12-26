@@ -1,5 +1,5 @@
 use crate::{
-    config::CopyMode,
+    config::{Config, CopyMode},
     engine::{self, Engine},
     monitor::Outcome,
     platform,
@@ -9,6 +9,7 @@ use crate::{
     subtitle::Srt,
 };
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,6 +27,98 @@ struct Job {
     dir: PathBuf,
     id: String,
     _video_lock: Option<VideoLock>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LocalCopy {
+    id: String,
+    file: String,
+    #[serde(flatten)]
+    stamp: scan::Stamp,
+    sha256: String,
+}
+
+const COPY_MARKER: &str = "video-copy.json";
+
+fn stage_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 6
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+fn hash_video(path: &Path, r: &Runner<'_>) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut sha = Sha256::new();
+    let mut block = vec![0; 4 * 1024 * 1024];
+    loop {
+        r.control.check()?;
+        let n = file.read(&mut block)?;
+        if n == 0 {
+            return Ok(format!("{:x}", sha.finalize()));
+        }
+        sha.update(&block[..n]);
+    }
+}
+
+// Keep the v2.0.0 identity byte-for-byte compatible. NAS drive and UNC aliases
+// share a key; a different stamp or transcription configuration never does.
+fn work_id(cfg: &Config, version: &str, video: &Video) -> Result<String> {
+    let t = &cfg.deep_seek;
+    let identity = serde_json::to_vec(&(
+        &video.key,
+        video.stamp,
+        version,
+        &cfg.transcription,
+        &t.model,
+        &t.target_language,
+        &t.translate_tone,
+        t.max_batch_size,
+    ))?;
+    Ok(format!("wj-{:x}", Sha256::digest(identity))[..27].to_owned())
+}
+
+fn validate_marker(
+    cfg: &Config,
+    version: &str,
+    video: &Video,
+    id: &str,
+    marker: &Path,
+) -> Result<()> {
+    let info = fs::symlink_metadata(marker).context("工作目录缺少任务标识，未使用现有文件")?;
+    ensure!(
+        info.is_file() && !platform::reparse(&info) && info.len() < 1024 * 1024,
+        "任务标识文件无效"
+    );
+    let meta: serde_json::Value = serde_json::from_slice(&fs::read(marker)?)?;
+    let path = meta["videoPath"].as_str().context("任务标识缺少视频路径")?;
+    ensure!(
+        meta["id"] == id
+            && meta["stamp"] == json!(video.stamp)
+            && meta["whisperJavVersion"] == version
+            && meta["model"] == cfg.deep_seek.model
+            && meta["targetLanguage"] == cfg.deep_seek.target_language
+            && cfg.paths.key(Path::new(path)) == video.key,
+        "任务标识不符，未使用现有文件"
+    );
+    Ok(())
+}
+
+pub fn preview(cfg: &Config, version: &str, video: &Video) -> Option<String> {
+    let id = work_id(cfg, version, video).ok()?;
+    let dir = cfg.paths.work_root.join(&id);
+    let meta = fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() || platform::reparse(&meta) {
+        return None;
+    }
+    validate_marker(cfg, version, video, &id, &dir.join("job.json")).ok()?;
+    Some(if dir.join("source.srt").is_file() {
+        "发现已保存的转录，启动时校验".into()
+    } else {
+        crate::resume::summary(&dir)
+    })
 }
 
 impl Job {
@@ -47,7 +140,13 @@ impl Job {
             return Ok(None);
         }
         let lock = match VideoLock::new(&video.path) {
-            Ok(guard) => Some(guard),
+            Ok(guard) => {
+                if guard.recovered {
+                    r.monitor
+                        .log(format!("[任务 {n}] 已独占接管上次中断遗留的视频锁"));
+                }
+                Some(guard)
+            }
             Err(e)
                 if e.kind() == io::ErrorKind::PermissionDenied
                     && !PathBuf::from(format!("{}.whisperjav.lock", video.path.display()))
@@ -57,9 +156,14 @@ impl Job {
                     .log(format!("[任务 {n}] 视频目录只读，完成后尝试人工输出目录"));
                 None
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists || e.raw_os_error() == Some(32) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ) || e.raw_os_error() == Some(32) =>
+            {
                 r.monitor.log(format!(
-                    "[任务 {n}] 已有视频锁，未改动 {}",
+                    "[任务 {n}] 视频锁正在使用或无法安全接管，跳过 {}",
                     video.path.display()
                 ));
                 return Ok(None);
@@ -67,19 +171,7 @@ impl Job {
             Err(e) => return Err(e).context("无法创建视频锁"),
         };
         let t = &r.cfg.deep_seek;
-        // Never infer ownership from a basename. A replaced video or different
-        // language/model configuration gets a separate, deterministic workspace.
-        let identity = serde_json::to_vec(&(
-            &video.key,
-            video.stamp,
-            &engine.version,
-            &r.cfg.transcription,
-            &t.model,
-            &t.target_language,
-            &t.translate_tone,
-            t.max_batch_size,
-        ))?;
-        let id = format!("wj-{:x}", Sha256::digest(identity))[..27].to_owned();
+        let id = work_id(r.cfg, &engine.version, &video)?;
         let dir = r.cfg.paths.work_root.join(&id);
         let marker = dir.join("job.json");
         match fs::create_dir(&dir) {
@@ -90,16 +182,13 @@ impl Job {
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 storage::ensure_directory(&dir)?;
-                let meta: serde_json::Value = serde_json::from_slice(
-                    &fs::read(&marker).context("工作目录缺少任务标识，未使用现有文件")?,
-                )?;
-                ensure!(meta["id"] == id, "任务标识不符，未使用现有文件");
                 for item in fs::read_dir(&dir)? {
                     ensure!(
                         !platform::reparse(&item?.metadata()?),
                         "工作目录含链接，已跳过"
                     );
                 }
+                validate_marker(r.cfg, &engine.version, &video, &id, &marker)?;
             }
             Err(e) => return Err(e.into()),
         }
@@ -113,6 +202,90 @@ impl Job {
         }))
     }
 
+    fn local_input(&self, r: &Runner<'_>, name: &Path) -> Result<Option<PathBuf>> {
+        let marker = self.dir.join(COPY_MARKER);
+        let saved = if marker.try_exists()? {
+            serde_json::from_slice::<LocalCopy>(&fs::read(&marker)?).ok()
+        } else {
+            None
+        };
+        let mut dirs = Vec::new();
+        if let Some(saved) = saved
+            && saved.id == self.id
+            && saved.stamp == self.video.stamp
+            && (stage_name(&saved.file, "media-") || stage_name(&saved.file, "asr-"))
+        {
+            dirs.push((saved.file, Some(saved.sha256)));
+        } else {
+            // v2.0.0 had no copy receipt. Verify the entire file once against
+            // the source before adopting it; never infer completion from size.
+            for item in fs::read_dir(&self.dir)? {
+                let item = item?;
+                let folder = item.file_name().to_string_lossy().into_owned();
+                if stage_name(&folder, "asr-") {
+                    dirs.push((folder, None));
+                }
+            }
+        }
+        for (folder, expected) in dirs {
+            let dir = self.dir.join(&folder);
+            let path = dir.join(name);
+            if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !platform::reparse(&m))
+                || !fs::symlink_metadata(&path).is_ok_and(|m| {
+                    m.is_file() && !platform::reparse(&m) && m.len() == self.video.stamp.size
+                })
+            {
+                continue;
+            }
+            r.monitor.phase(
+                self.n,
+                &self.video.path,
+                &self.dir,
+                "校验本地视频副本",
+                None,
+            );
+            let sha256 = hash_video(&path, r)?;
+            let matched = match expected {
+                Some(value) => sha256 == value,
+                None => {
+                    r.monitor.log(format!(
+                        "[任务 {}] 首次续跑，核对旧副本与原视频的完整内容",
+                        self.n
+                    ));
+                    let same = hash_video(&self.video.path, r)? == sha256;
+                    if same {
+                        self.video.unchanged()?;
+                        self.save_copy(&folder, &sha256)?;
+                    }
+                    same
+                }
+            };
+            if matched {
+                self.video.unchanged()?;
+                r.monitor
+                    .log(format!("[任务 {}] 已复用完整本地副本，跳过复制", self.n));
+                return Ok(Some(path));
+            }
+            r.monitor.log(format!(
+                "[任务 {}] 副本校验不符，将从源视频重新复制",
+                self.n
+            ));
+        }
+        Ok(None)
+    }
+
+    fn save_copy(&self, folder: &str, hash: &str) -> Result<()> {
+        storage::json(
+            &self.dir.join(COPY_MARKER),
+            &LocalCopy {
+                id: self.id.clone(),
+                stamp: self.video.stamp,
+                file: folder.to_owned(),
+                sha256: hash.to_owned(),
+            },
+        )
+    }
+
     fn input(&self, r: &Runner<'_>, temp: &Path) -> Result<PathBuf> {
         let settings = &r.cfg.processing;
         let copy = match settings.copy_mode {
@@ -122,7 +295,18 @@ impl Job {
             CopyMode::Always => true,
             CopyMode::Never => false,
         };
-        let needed = if copy { self.video.stamp.size } else { 0 };
+        let name =
+            Path::new("input").with_extension(self.video.path.extension().context("缺少扩展名")?);
+        let existing = if copy {
+            self.local_input(r, &name)?
+        } else {
+            None
+        };
+        let needed = if copy && existing.is_none() {
+            self.video.stamp.size
+        } else {
+            0
+        };
         let free = platform::free_space(temp)?;
         let reserve = u64::from(settings.reserve_space_mib) * 1024 * 1024;
         ensure!(
@@ -135,13 +319,18 @@ impl Job {
         if !copy {
             return Ok(self.video.path.clone());
         }
+        if let Some(path) = existing {
+            return Ok(path);
+        }
         r.monitor
             .phase(self.n, &self.video.path, &self.dir, "复制视频到本地", None);
-        let dest = temp
-            .join("input")
-            .with_extension(self.video.path.extension().context("缺少扩展名")?);
+        let folder = tempfile::Builder::new()
+            .prefix("media-")
+            .tempdir_in(&self.dir)?;
+        let dest = folder.path().join(name);
         let mut input = File::open(&self.video.path)?;
         let mut output = File::create_new(&dest)?;
+        let mut sha = Sha256::new();
         let mut block = vec![0; 4 * 1024 * 1024];
         let mut copied = 0u64;
         let mut heartbeat = Instant::now();
@@ -152,6 +341,7 @@ impl Job {
                 break;
             }
             output.write_all(&block[..len])?;
+            sha.update(&block[..len]);
             copied += len as u64;
             ensure!(copied <= needed, "视频复制时源文件变大");
             if heartbeat.elapsed().as_secs() >= 5 {
@@ -168,7 +358,37 @@ impl Job {
             "本地副本大小不符"
         );
         self.video.unchanged()?;
+        drop(output);
+        self.save_copy(
+            folder
+                .path()
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("副本目录无效")?,
+            &format!("{:x}", sha.finalize()),
+        )?;
+        let _ = folder.keep();
         Ok(dest)
+    }
+
+    fn release_copy(&self, input: &Path) -> Result<()> {
+        // Only remove the file from our own verified media directory. Old
+        // workspaces, the source video and unknown files are never removed.
+        if input == self.video.path {
+            return Ok(());
+        }
+        if let Some(dir) = input.parent()
+            && dir.parent() == Some(self.dir.as_path())
+            && dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| stage_name(name, "media-"))
+        {
+            storage::remove_file(input)?;
+            fs::remove_dir(dir)?;
+        }
+        storage::remove_file(&self.dir.join(COPY_MARKER))?;
+        Ok(())
     }
 
     fn prepare(&self, r: &Runner<'_>, engine: &Engine) -> Result<()> {
@@ -177,8 +397,20 @@ impl Job {
             r.monitor.log(format!("[任务 {}] 复用已校验的转录", self.n));
             return Ok(());
         }
+        if engine.resume_python.is_some() {
+            r.monitor.log(format!(
+                "[任务 {}] 已开启分段续跑 | {} | 重新切分后按音频逐段校验",
+                self.n,
+                crate::resume::summary(&self.dir)
+            ));
+        } else {
+            r.monitor.log(format!(
+                "[任务 {}] 当前引擎使用完整转录模式，仅复用已完成的整份字幕",
+                self.n
+            ));
+        }
         let temp = tempfile::Builder::new()
-            .prefix("asr-")
+            .prefix("asr-run-")
             .tempdir_in(&self.dir)?;
         let input = self.input(r, temp.path())?;
         let cmd = engine.transcribe(r.cfg, &input, temp.path())?;
@@ -209,6 +441,12 @@ impl Job {
         );
         self.video.unchanged()?;
         storage::publish(&self.source(), &src.bytes)?;
+        if let Err(e) = self.release_copy(&input) {
+            r.monitor.log(format!(
+                "[任务 {}] 完整转录已保存，保留本地副本 {e:#}",
+                self.n
+            ));
+        }
         r.monitor
             .log(format!("[任务 {}] 转录完成，共 {} 条", self.n, src.len()));
         temp.close().context("无法清理本轮转录临时文件")?;
@@ -311,6 +549,7 @@ impl Job {
     }
 
     fn cleanup(&self) -> Result<()> {
+        crate::resume::cleanup(&self.dir)?;
         // Never recursively remove a reused work folder. Unknown files belong to the user.
         const OWNED: &[&str] = &[
             "source.srt",

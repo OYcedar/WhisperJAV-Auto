@@ -1,4 +1,4 @@
-**[下载最新版（Windows x64）](https://github.com/OYcedar/WhisperJAV-Auto/releases/latest)** · **[直接下载 v2.0.0 完整包 ZIP](https://github.com/OYcedar/WhisperJAV-Auto/releases/download/v2.0.0/WhisperJAV-Auto-v2.0.0-windows-x64.zip)** · [单独下载最新版 EXE](https://github.com/OYcedar/WhisperJAV-Auto/releases/latest/download/whisperjav-auto.exe) · [SHA-256 校验文件](https://github.com/OYcedar/WhisperJAV-Auto/releases/latest/download/SHA256SUMS.txt)
+**[下载最新版（Windows x64）](https://github.com/OYcedar/WhisperJAV-Auto/releases/latest)** · **[直接下载 v2.1.0 完整包 ZIP](https://github.com/OYcedar/WhisperJAV-Auto/releases/download/v2.1.0/WhisperJAV-Auto-v2.1.0-windows-x64.zip)** · [单独下载最新版 EXE](https://github.com/OYcedar/WhisperJAV-Auto/releases/latest/download/whisperjav-auto.exe) · [SHA-256 校验文件](https://github.com/OYcedar/WhisperJAV-Auto/releases/latest/download/SHA256SUMS.txt)
 
 # WhisperJAV-Auto
 
@@ -61,6 +61,14 @@ if ($LASTEXITCODE -ne 0) { throw '请检查视频目录或 MKV 探测错误' }
 
 **每次开启只跑一轮。** 显示 `ON` 且“当前空闲”时，新增视频后可以再次双击开启。程序不会创建计划任务。已有计划任务可调用 `bin\whisperjav-auto.exe run`，开关关闭时会自动跳过。
 
+## 中断后怎么继续
+
+1. 如需中途停下，按 `Ctrl+C` 或双击 **关闭中文字幕自动处理.bat**。等待退出，保留原视频、`config.json` 和工作目录。意外关窗后也可以恢复已保存的进度。
+2. 重新双击 **开启中文字幕自动处理.bat**。程序会自动接管无人占用的空锁。切勿手动删除正在使用的锁。
+3. 如果有完整本地副本，程序会先校验，匹配后跳过复制。开始转录后会重新加载模型、切分音频，逐段核对断点。看日志里的“已复用”和“新识别”即可确认实际进度。
+
+v2.1.0 支持在 WhisperJAV 1.10.4 的 Fidelity、Balanced 两遍中分别恢复进度。升级自 v2.0.0 时，还会检查原工作目录中的 Fidelity 分段记录。缺少完整记录、音频不符或中断时尚未写完的片段会重新识别。更换视频、模型或处理参数可能会建立新任务。
+
 ## 常见问题
 
 | 遇到的情况 | 怎么处理 |
@@ -68,6 +76,7 @@ if ($LASTEXITCODE -ne 0) { throw '请检查视频目录或 MKV 探测错误' }
 | 找不到引擎或 FFprobe | 检查 `whisperJavInstallDir` 是否指向引擎根目录。确认翻译组件已安装，且 FFmpeg 和 FFprobe 在安装目录内或系统 `PATH` 中。 |
 | 找不到密钥 | 检查用户变量名是否为 `DEEPSEEK_API_KEY`，并重新打开终端。`check` 只确认已配置密钥，不验证有效性或余额。 |
 | 扫描到视频，但本轮为 0 | 查看扫描统计。程序默认跳过最近 30 分钟内修改的视频、已有外挂字幕或 MKV 内嵌字幕的视频，以及带 `-C` 等标记的文件。 |
+| 显示“视频锁正在使用或无法安全接管” | 检查本机和其他访问 NAS 的电脑是否仍在处理同一视频。等待占用解除后再开。非空锁或指向其他文件的链接会保留。 |
 | 翻译中断或写回失败 | 修复网络、余额或写入权限后重新开启。保留 `work` 可复用已完成的转录或译文。写回失败时也请检查 `manual-output`。 |
 
 更多选项见 [详细使用说明](./使用说明.md)，包括 NAS 映射、模型缓存、并发数、跳过规则和日志位置。请勿公开 `config.json`、密钥、日志、工作目录或字幕。
@@ -101,5 +110,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Clippy 检查失败' }
 cargo test --locked
 if ($LASTEXITCODE -ne 0) { throw '测试失败' }
 ```
+
+分段适配测试需要使用装有 `srt` 的 WhisperJAV 环境，在仓库根目录用该环境的 Python 运行 `python -I -B tests/test_scene_resume.py`。测试不加载模型。
 
 </details>

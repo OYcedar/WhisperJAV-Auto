@@ -68,6 +68,7 @@ pub struct Runner<'a> {
 
 #[derive(Default)]
 struct Evidence {
+    resume: [Option<String>; 2],
     invalid_media: bool,
     service_error: Option<&'static str>,
     incomplete: bool,
@@ -110,6 +111,19 @@ fn status_line(line: &str) -> Option<String> {
 }
 
 fn consume(line: &str, evidence: &mut Evidence, progress: &Mutex<String>) {
+    if let Some((pass, detail)) = line
+        .strip_prefix("WJA-RESUME ")
+        .and_then(|s| s.split_once(' '))
+        && matches!(pass, "1" | "2")
+    {
+        let message = format!(
+            "第 {pass} 遍 {}",
+            detail.chars().take(110).collect::<String>()
+        );
+        *progress.lock().unwrap() = message.clone();
+        evidence.resume[usize::from(pass == "2")] = Some(message);
+        return;
+    }
     let lower = line.to_ascii_lowercase();
     evidence.invalid_media |= lower.contains("moov atom not found")
         || lower.contains("invalid data found when processing input");
@@ -279,6 +293,9 @@ impl Runner<'_> {
             "[任务 {n}] {title} {exit} | 耗时 {:.1} 秒",
             started.elapsed().as_secs_f64()
         ));
+        for report in a.resume.into_iter().chain(b.resume).flatten() {
+            self.monitor.log(format!("[任务 {n}] {report}"));
+        }
         if let Some(warning) = a.warning.or(b.warning) {
             self.monitor
                 .log(format!("[任务 {n}] 引擎参数调整 {warning}"));

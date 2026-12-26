@@ -239,6 +239,77 @@ fn resume() {
     f.idle();
 }
 
+fn recover_only_idle_video_lock() {
+    let f = Fixture::new();
+    f.media("sample.mp4", "video");
+    let lock = f.path("videos/sample.mp4.whisperjav.lock");
+    fs::write(&lock, "reserved").unwrap();
+    f.run(&["start"], "", 0);
+    assert_eq!(f.last()["skipped"], 1);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "reserved");
+    fs::write(&lock, []).unwrap();
+    let guard = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .unwrap();
+    guard.try_lock().unwrap();
+    f.run(&["run"], "", 0);
+    assert_eq!(f.last()["skipped"], 1);
+    assert_eq!(f.calls("whisperjav"), 0);
+    assert!(lock.exists());
+    drop(guard);
+    let log = f.run(&["run"], "", 0);
+    assert!(log.contains("已独占接管"));
+    assert_eq!(f.last()["completed"], 1);
+    assert_eq!(f.calls("whisperjav"), 1);
+    f.idle();
+}
+
+fn changed_local_copy_is_not_reused() {
+    let f = Fixture::new();
+    f.media("sample.mp4", "video");
+    f.run(&["start"], "bad-count", 1);
+    let job = fs::read_dir(f.path("work"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let marker: Value =
+        serde_json::from_slice(&fs::read(job.join("video-copy.json")).unwrap()).unwrap();
+    let cached = job.join(marker["file"].as_str().unwrap()).join("input.mp4");
+    assert_eq!(fs::read(&cached).unwrap(), b"video");
+    fs::write(&cached, b"other").unwrap();
+    let log = f.run(&["run"], "", 0);
+    assert!(log.contains("副本校验不符"));
+    assert!(!log.contains("已复用完整本地副本"));
+    assert_eq!(fs::read(&cached).unwrap(), b"other");
+    assert_eq!(f.last()["completed"], 1);
+    f.idle();
+}
+
+fn mismatched_job_cannot_resume() {
+    let f = Fixture::new();
+    f.media("sample.mp4", "video");
+    f.run(&["start"], "incomplete", 1);
+    let job = fs::read_dir(f.path("work"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = job.join("job.json");
+    let mut marker: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    marker["videoPath"] = json!("unrelated.mp4");
+    fs::write(&path, marker.to_string()).unwrap();
+    assert!(f.run(&["run"], "", 1).contains("任务标识不符"));
+    assert_eq!(f.calls("whisperjav-translate"), 1);
+    assert!(!f.path("videos/sample.srt").exists());
+    assert!(job.join("source.srt").exists());
+    f.idle();
+}
+
 fn no_clobber() {
     let f = Fixture::new();
     f.media("sample.mp4", "video");
@@ -322,6 +393,10 @@ fn cancellation() {
     assert_eq!(f.last()["status"], "interrupted");
     assert!(!f.path("enabled.flag").exists());
     f.run(&["run"], "", 0);
+    let resumed = f.run(&["start"], "", 0);
+    assert!(resumed.contains("已复用完整本地副本"));
+    assert_eq!(f.last()["completed"], 1);
+    assert_eq!(fs::read_dir(f.path("work")).unwrap().count(), 0);
     f.idle();
 }
 
@@ -335,11 +410,17 @@ fn main() {
         tools::serve(name);
         return;
     }
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 11] = [
         ("bounded_probes", bounded_probes),
         ("selection", selection),
         ("mkv_cache", mkv_cache),
         ("resume", resume),
+        ("recover_only_idle_video_lock", recover_only_idle_video_lock),
+        (
+            "changed_local_copy_is_not_reused",
+            changed_local_copy_is_not_reused,
+        ),
+        ("mismatched_job_cannot_resume", mismatched_job_cannot_resume),
         ("no_clobber", no_clobber),
         ("updated_media", updated_media),
         ("parallel_translation", parallel_translation),

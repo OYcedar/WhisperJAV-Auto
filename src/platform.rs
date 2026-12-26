@@ -177,16 +177,92 @@ pub fn reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-pub fn video_lock(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(windows)]
+// The NAS may retain a zero-byte sidecar after a disconnected client exits.
+// Reopen it exclusively, never delete by pathname and retry. The handle used
+// to check the object must remain the owner throughout the job.
+#[cfg(windows)]
+pub fn video_lock(path: &Path) -> io::Result<(File, bool)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_DELETE_ON_CLOSE,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FileDispositionInfo,
+        GetFileInformationByHandle, SetFileInformationByHandle,
+    };
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.share_mode(0)
-            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE);
+        Ok(f) => return Ok((f, false)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
-    opts.open(path)
+    let file = OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || reparse(&meta) || meta.len() != 0 {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the exclusive handle is live and info is writable for this call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.nNumberOfLinks > 1 {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle owns this exact regular file with DELETE access.
+    // The fully initialized buffer and file both live through the call.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((file, true))
+}
+
+#[cfg(not(windows))]
+pub fn video_lock(path: &Path) -> io::Result<(File, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let (file, recovered) = match File::create_new(path) {
+        Ok(f) => (f, false),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_file() || meta.len() != 0 {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            (OpenOptions::new().read(true).write(true).open(path)?, true)
+        }
+        Err(e) => return Err(e),
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    let held = file.metadata()?;
+    let entry = fs::symlink_metadata(path)?;
+    if !entry.is_file()
+        || held.len() != 0
+        || held.nlink() != 1
+        || (held.dev(), held.ino()) != (entry.dev(), entry.ino())
+    {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    Ok((file, recovered))
 }
 
 pub struct Process {

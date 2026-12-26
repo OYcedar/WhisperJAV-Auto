@@ -408,7 +408,11 @@ pub fn status(cfg: &Config) -> Result<()> {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
             })
             .count();
-        println!("工作目录 {} | {count} 个 SRT", dir.display());
+        println!(
+            "工作目录 {} | {count} 个任务级 SRT | {}",
+            dir.display(),
+            crate::resume::summary(&dir)
+        );
     }
     for file in recent(&p.base_dir.join("logs"), false) {
         println!("近期日志 {}", file.display());

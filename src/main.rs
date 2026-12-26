@@ -3,6 +3,7 @@ mod engine;
 mod job;
 mod monitor;
 mod platform;
+mod resume;
 mod runner;
 mod scan;
 mod storage;
@@ -223,8 +224,18 @@ fn execute() -> Result<ExitCode> {
             } else {
                 println!("{}", result.stats.summary());
                 if list {
+                    let version =
+                        engine::find_tool(&cfg.paths.whisper_jav_install_dir, "whisperjav")
+                            .ok()
+                            .and_then(|exe| engine::installed_version(&exe));
                     for video in &result.queue {
                         println!("{}", video.path.display());
+                        if let Some(summary) = version
+                            .as_deref()
+                            .and_then(|v| job::preview(&cfg, v, video))
+                        {
+                            println!("  {summary}");
+                        }
                     }
                 }
             }

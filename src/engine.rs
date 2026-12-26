@@ -9,6 +9,7 @@ use std::{
 
 pub struct Engine {
     pub asr: PathBuf,
+    pub resume_python: Option<PathBuf>,
     pub translator: PathBuf,
     pub version: String,
     pub modern: bool,
@@ -194,16 +195,23 @@ impl Engine {
             dir.display()
         );
         asr_arguments(&mut Command::new(&asr), &cfg.transcription, modern)?;
+        let version = version.unwrap_or_else(|| "未知，按新接口处理".into());
+        let resume_python = crate::resume::interpreter(&asr, &version, &cfg.transcription);
         Ok(Self {
             asr,
+            resume_python,
             translator,
-            version: version.unwrap_or_else(|| "未知，按新接口处理".into()),
+            version,
             modern,
         })
     }
 
     pub fn transcribe(&self, cfg: &Config, video: &Path, out: &Path) -> Result<Command> {
-        let mut cmd = python_command(&self.asr, cfg, out)?;
+        let python = &self.resume_python;
+        let mut cmd = python_command(python.as_deref().unwrap_or(&self.asr), cfg, out)?;
+        if python.is_some() {
+            crate::resume::attach(&mut cmd, out)?;
+        }
         cmd.arg(video);
         asr_arguments(&mut cmd, &cfg.transcription, self.modern)?;
         cmd.arg("--output-dir")
