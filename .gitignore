@@ -5,6 +5,11 @@ internal/legacy/
 # Runtime state
 enabled.flag
 *.lock
+!Cargo.lock
+/target/
+/bin/
+/probe-cache.json
+/.whisperjav-*.tmp
 current-*.log
 current-pid.txt
 main-pid.txt

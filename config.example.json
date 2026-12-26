@@ -1,16 +1,15 @@
 {
   "paths": {
-    "baseDir": "D:\\WhisperJAV-Auto",
-    "workRoot": "E:\\WhisperJAV-Auto\\work",
-    "manualOutputDir": "D:\\WhisperJAV-Auto\\manual-output",
+    "baseDir": ".",
+    "workRoot": "work",
+    "manualOutputDir": "manual-output",
     "videoRoots": [
       "X:\\videos"
     ],
-    "nasDrivePrefix": "X:\\",
-    "nasUncPrefix": "\\\\SERVER\\Share\\",
-    "whisperJavInstallDir": "D:\\whisperjav",
-    "systemPowerShell": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-    "windowsTerminal": "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe"
+    "nasDrivePrefix": "",
+    "nasUncPrefix": "",
+    "whisperJavInstallDir": "D:\\WhisperJAV-1.10.4",
+    "modelCacheRoot": ""
   },
   "deepSeek": {
     "apiKeyEnv": "DEEPSEEK_API_KEY",
@@ -24,10 +23,17 @@
     "logRetentionDays": 30,
     "maxFilesPerRun": 0,
     "maxConcurrentTranslations": 1,
-    "minAgeMinutes": 30
+    "minAgeMinutes": 30,
+    "maxConcurrentProbes": 2,
+    "probeTimeoutSeconds": 45,
+    "transcriptionTimeoutMinutes": 0,
+    "translationTimeoutMinutes": 0,
+    "copyMode": "auto",
+    "reserveSpaceMiB": 5120
   },
   "transcription": {
     "sourceLanguage": "japanese",
+    "offline": false,
     "subsLanguage": "native",
     "outputFormat": "srt",
     "pass1Pipeline": "fidelity",
