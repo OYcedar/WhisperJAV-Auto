@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path};
 
+mod split;
+
 pub struct Srt {
     pub bytes: Vec<u8>,
     times: Vec<(u64, u64)>,
@@ -68,14 +70,27 @@ impl Srt {
         self.times.len()
     }
 
-    pub fn verify_translation(&self, translated: &Self, target: &str) -> Result<()> {
+    pub fn verify_translation(
+        &self,
+        translated: &Self,
+        target: &str,
+        project: &Path,
+    ) -> Result<()> {
         ensure!(
-            self.len() == translated.len(),
+            self.len() <= translated.len(),
             "译文条数不符，原文 {} 条，译文 {} 条",
             self.len(),
             translated.len()
         );
-        if let Some(i) = self
+        if self.len() < translated.len() {
+            split::verify(self, translated, target, project).with_context(|| {
+                format!(
+                    "原文 {} 条，译文 {} 条，未能验证拆句",
+                    self.len(),
+                    translated.len()
+                )
+            })?;
+        } else if let Some(i) = self
             .times
             .iter()
             .zip(&translated.times)
@@ -83,7 +98,19 @@ impl Srt {
         {
             anyhow::bail!("译文第 {} 条时间轴与原文不符", i + 1);
         }
-        ensure!(self.text != translated.text, "译文与原文完全相同");
+        self.verify_text(translated, target)
+    }
+
+    fn verify_text(&self, translated: &Self, target: &str) -> Result<()> {
+        // A different choice of line breaks alone is not a translation.
+        ensure!(
+            !self
+                .text
+                .lines()
+                .flat_map(str::chars)
+                .eq(translated.text.lines().flat_map(str::chars)),
+            "译文与原文完全相同"
+        );
         ensure!(
             !["Translation>", "Original>", "<summary>", "<scene>"]
                 .iter()
@@ -101,6 +128,38 @@ impl Srt {
         }
         Ok(())
     }
+
+    // Keep the original export intact for project verification on a write retry.
+    // Drop a trailing decoder replacement only when it came from the same ASR cue.
+    pub fn clean_for_output(&self, source: &Self, target: &str) -> Result<Option<Self>> {
+        if !self.text.contains('\u{fffd}') {
+            return Ok(None);
+        }
+        let mut src = source.times.iter().zip(source.text.lines()).peekable();
+        for ((_, end), line) in self.times.iter().zip(self.text.lines()) {
+            let (range, text) = src.peek().context("译文超出原文时间轴")?;
+            if line.contains('\u{fffd}') {
+                ensure!(
+                    range.1 == *end
+                        && text.ends_with('\u{fffd}')
+                        && line.ends_with('\u{fffd}')
+                        && line.matches('\u{fffd}').count() == 1,
+                    "译文含无法核对的乱码，已保留供检查"
+                );
+            }
+            if range.1 == *end {
+                src.next();
+            }
+        }
+        let clean = Self::parse(
+            std::str::from_utf8(&self.bytes)?
+                .replace('\u{fffd}', "")
+                .into_bytes(),
+        )?;
+        ensure!(clean.times == self.times, "清理乱码后字幕时间轴有变化");
+        source.verify_text(&clean, target)?;
+        Ok(Some(clean))
+    }
 }
 
 #[cfg(test)]
@@ -115,8 +174,29 @@ mod tests {
     fn handle_bom_crlf_and_multiline() {
         let src = parse(SAMPLE).unwrap();
         assert_eq!(src.len(), 2);
-        src.verify_translation(&parse(ZH).unwrap(), "chinese")
+        src.verify_translation(&parse(ZH).unwrap(), "chinese", Path::new(""))
             .unwrap();
+    }
+
+    #[test]
+    fn remove_only_correlated_trailing_replacement() {
+        let src = parse(&SAMPLE.replace("こんにちは。", "こんにちは。\u{fffd}")).unwrap();
+        let good = parse(&ZH.replace("你好。", "你好。\u{fffd}")).unwrap();
+        let cleaned = good.clean_for_output(&src, "chinese").unwrap().unwrap();
+        assert_eq!(cleaned.bytes, ZH.as_bytes());
+        assert!(cleaned.clean_for_output(&src, "chinese").unwrap().is_none());
+        for bad in [
+            ZH.replace("你好。", "\u{fffd}"),
+            ZH.replace("你好。", "你\u{fffd}好。"),
+            ZH.replace("晴天。", "晴天。\u{fffd}"),
+        ] {
+            assert!(
+                parse(&bad)
+                    .unwrap()
+                    .clean_for_output(&src, "chinese")
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -141,7 +221,7 @@ mod tests {
                 .replace("今天是晴天。", "Sunny"),
         ] {
             assert!(
-                src.verify_translation(&parse(&raw).unwrap(), "chinese")
+                src.verify_translation(&parse(&raw).unwrap(), "chinese", Path::new(""))
                     .is_err()
             );
         }

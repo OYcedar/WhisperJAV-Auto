@@ -6,6 +6,25 @@ pub const SECRET: &str = "do-not-log-this-fixture-secret";
 pub const SOURCE: &str = "1\r\n00:00:00,250 --> 00:00:01,500\r\nおはよう。\r\n\r\n2\r\n00:00:01,850 --> 00:00:02,220\r\nまたね。\r\n";
 pub const TARGET: &str =
     "1\n00:00:00,250 --> 00:00:01,500\n早上好。\n\n2\n00:00:01,850 --> 00:00:02,220\n再见。\n";
+pub const SPLIT: &str = "1\n00:00:00,250 --> 00:00:00,809\n早上\n\n2\n00:00:00,859 --> 00:00:01,500\n好。\n\n3\n00:00:01,850 --> 00:00:02,220\n再见。\n";
+
+pub fn split_project() -> serde_json::Value {
+    let lines = |content: [&str; 3]| {
+        json!([
+            {"index":1, "start":0.25, "end":0.809999, "content":content[0]},
+            {"index":2, "start":0.859999, "end":1.5, "content":content[1]},
+            {"index":3, "start":1.85, "end":2.22, "content":content[2]}
+        ])
+    };
+    json!({
+        "settings":{"target_language":"Chinese"}, "scenecount":1,
+        "scenes":[{"all_translated":true,"batchcount":1,"linecount":3,"batches":[{
+            "all_translated":true, "size":3,
+            "originals":lines(["おは", "よう。","またね。"]),
+            "translated":lines(["早上", "好。","再见。"])
+        }]}]
+    })
+}
 
 pub fn serve(name: &str) {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -82,6 +101,19 @@ pub fn serve(name: &str) {
                     process::exit(1);
                 }
                 "drift" => out = out.replace("01,850", "01,860"),
+                "split" | "split-failure" | "split-invalid" | "split-race" => {
+                    let mut project = split_project();
+                    match mode.as_str() {
+                        "split-failure" => eprintln!("TRANSLATION INCOMPLETE: 1 of 3"),
+                        "split-invalid" => project["scenes"][0]["all_translated"] = json!(false),
+                        "split-race" => {
+                            fs::write(root.join("videos/sample.srt"), "user file").unwrap()
+                        }
+                        _ => (),
+                    }
+                    fs::write(src.with_extension("subtrans"), project.to_string()).unwrap();
+                    out = SPLIT.into();
+                }
                 "race" => fs::write(root.join("videos/sample.srt"), "user file").unwrap(),
                 "barrier" => {
                     let file = root.join(format!("ready-{}", process::id()));

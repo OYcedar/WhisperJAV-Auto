@@ -463,11 +463,28 @@ impl Job {
         }
         let original = Srt::read(&self.source())?;
         let target = &r.cfg.deep_seek.target_language;
-        let translated = if self.translated().try_exists()? {
-            let srt = Srt::read(&self.translated())?;
-            original.verify_translation(&srt, target)?;
+        let project = self.source().with_extension("subtrans");
+        let review = self.dir.join("review-translation.srt");
+        let verify = |srt: Srt| -> Result<_> {
+            original.verify_translation(&srt, target, &project)?;
+            let cleaned = srt.clean_for_output(&original, target)?;
+            Ok((srt, cleaned))
+        };
+        let cached = self.translated().try_exists()?;
+        let (translated, cleaned) = if cached {
+            let ready = verify(Srt::read(&self.translated())?)?;
             r.monitor.log(format!("[任务 {}] 复用待写回的译文", self.n));
-            srt
+            ready
+        } else if !review.try_exists()?
+            && let Ok(srt) = Srt::read(&self.dir.join("incomplete.srt"))
+            && srt.len() > original.len()
+            && let Ok(ready) = verify(srt)
+        {
+            // v2.1.0 quarantined successful exports when PySubtrans split long
+            // lines. Only recover them with full independent project evidence.
+            r.monitor
+                .log(format!("[任务 {}] 复用已核实的拆句译文，跳过翻译", self.n));
+            ready
         } else {
             // Stable input lets PySubtrans resume its source.subtrans project. A fresh
             // output directory prevents a failed invocation from publishing an older SRT.
@@ -477,26 +494,40 @@ impl Job {
             let pending = temp.path().join("pending.srt");
             let cmd = engine.translate(r.cfg, &self.source(), &pending, temp.path())?;
             let exit = r.run(self.n, &self.video, &self.dir, Step::Translate, cmd);
-            let result = exit.and_then(|()| {
-                let translated = Srt::read(&pending)?;
-                original.verify_translation(&translated, target)?;
-                Ok(translated)
-            });
-            let srt = match result {
-                Ok(srt) => srt,
+            let result = exit.and_then(|()| Srt::read(&pending)).and_then(verify);
+            let ready = match result {
+                Ok(ready) => ready,
                 Err(e) => {
+                    // A failed export is diagnostic only, never a resume point.
                     if let Ok(srt) = Srt::read(&pending) {
-                        storage::replace(&self.dir.join("incomplete.srt"), &srt.bytes)?;
+                        storage::replace(&review, &srt.bytes)?;
                     }
                     return Err(e);
                 }
             };
-            storage::publish(&self.translated(), &srt.bytes)?;
-            temp.close().context("无法清理本轮翻译临时文件")?;
-            srt
+            if let Err(e) = temp.close() {
+                r.monitor
+                    .log(format!("[任务 {}] 翻译临时目录清理失败 {e}", self.n));
+            }
+            ready
         };
+        if !cached {
+            storage::publish(&self.translated(), &translated.bytes)?;
+        }
         r.control.check()?;
-        self.deliver(r, &translated)
+        if translated.len() > original.len() {
+            r.monitor.log(format!(
+                "[任务 {}] 拆句校验通过，原文 {} 条，译文 {} 条",
+                self.n,
+                original.len(),
+                translated.len()
+            ));
+        }
+        if cleaned.is_some() {
+            r.monitor
+                .log(format!("[任务 {}] 已去除与原文对应的句尾乱码", self.n));
+        }
+        self.deliver(r, cleaned.as_ref().unwrap_or(&translated))
     }
 
     fn deliver(&self, r: &Runner<'_>, srt: &Srt) -> Result<Outcome> {
@@ -558,6 +589,7 @@ impl Job {
             "translated.srt",
             "whisperjav_run.json",
             "incomplete.srt",
+            "review-translation.srt",
             "review.srt",
             "job.json",
         ];

@@ -239,6 +239,74 @@ fn resume() {
     f.idle();
 }
 
+fn split_translations() {
+    let f = Fixture::new();
+    f.media("sample.mp4", "video");
+    f.run(&["start"], "split-failure", 1);
+    let out = f.path("videos/sample.srt");
+    assert!(!out.exists());
+    f.run(&["run"], "split-invalid", 1);
+    assert_eq!(f.calls("whisperjav-translate"), 2);
+    assert!(!out.exists());
+    let log = f.run(&["run"], "split", 0);
+    assert!(log.contains("拆句校验通过"));
+    assert_eq!(f.calls("whisperjav"), 1);
+    assert_eq!(f.calls("whisperjav-translate"), 3);
+    assert_eq!(fs::read_to_string(out).unwrap(), tools::SPLIT);
+    assert_eq!(f.scan()["queued"], 0);
+    assert_eq!(fs::read_dir(f.path("work")).unwrap().count(), 0);
+    f.idle();
+}
+
+fn recover_old_split_without_api() {
+    let f = Fixture::new();
+    f.media("sample.mp4", "video");
+    f.run(&["start"], "split-invalid", 1);
+    let work = fs::read_dir(f.path("work"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // Recreate the v2.1.0 layout, including its old quarantine filename.
+    fs::rename(
+        work.join("review-translation.srt"),
+        work.join("incomplete.srt"),
+    )
+    .unwrap();
+    fs::write(
+        work.join("source.subtrans"),
+        tools::split_project().to_string(),
+    )
+    .unwrap();
+    let log = f.run(&["run"], "balance", 0);
+    assert!(log.contains("跳过翻译"));
+    assert_eq!(f.calls("whisperjav"), 1);
+    assert_eq!(f.calls("whisperjav-translate"), 1);
+    assert_eq!(
+        fs::read_to_string(f.path("videos/sample.srt")).unwrap(),
+        tools::SPLIT
+    );
+    f.idle();
+}
+
+fn split_write_retry() {
+    let f = Fixture::new();
+    f.media("sample.mp4", "video");
+    let out = f.path("videos/sample.srt");
+    f.run(&["start"], "split-race", 1);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "user file");
+    assert_eq!(
+        fs::read_to_string(f.path("manual-output/sample.srt")).unwrap(),
+        tools::SPLIT
+    );
+    fs::remove_file(&out).unwrap();
+    f.run(&["run"], "balance", 0);
+    assert_eq!(f.calls("whisperjav-translate"), 1);
+    assert_eq!(fs::read_to_string(out).unwrap(), tools::SPLIT);
+    f.idle();
+}
+
 fn recover_only_idle_video_lock() {
     let f = Fixture::new();
     f.media("sample.mp4", "video");
@@ -410,11 +478,17 @@ fn main() {
         tools::serve(name);
         return;
     }
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 14] = [
         ("bounded_probes", bounded_probes),
         ("selection", selection),
         ("mkv_cache", mkv_cache),
         ("resume", resume),
+        ("split_translations", split_translations),
+        (
+            "recover_old_split_without_api",
+            recover_old_split_without_api,
+        ),
+        ("split_write_retry", split_write_retry),
         ("recover_only_idle_video_lock", recover_only_idle_video_lock),
         (
             "changed_local_copy_is_not_reused",
